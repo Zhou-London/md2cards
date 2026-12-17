@@ -6,14 +6,15 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
-import { renderMarkdown } from './lib/markdown.mjs';
-import { buildHtmlDocument, THEMES } from './lib/template.mjs';
+import { ensureHeroUiStylesheet } from './lib/heroui-css.mjs';
+import { escapeHtml, renderMarkdown } from './lib/markdown.mjs';
+import { buildHtmlDocument } from './lib/template.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const HELP_TEXT = `
-md2cards — 将 Markdown 渲染并智能分页切分为固定长宽比的阅读卡片图片
+md2cards — 将 Markdown（含 LaTeX 公式、Mermaid 图表、GitHub 提示块与代码高亮）渲染为固定长宽比阅读卡片（基于 HeroUI v3 视觉系统）
 
 用法:
   node md2cards.mjs <input.md> [选项]
@@ -24,7 +25,6 @@ md2cards — 将 Markdown 渲染并智能分页切分为固定长宽比的阅读
   -w, --width <px>          输出图片像素宽度（默认: 1080）
   -s, --scale <n>           渲染清晰度倍率 DPR（默认: 2）
   -f, --font-size <px>      正文逻辑字号（默认按卡片宽度自适应，3:4@1080px 为 16.5）
-  -t, --theme <name>        主题风格: paper（默认暖纸）| clean（清爽白）| dark（暗夜）
       --frameless           无外框模式（铺满整张图片，更偏电子书整页）
       --no-header           隐藏第 2 页起顶部的运行标题栏
       --no-footer           隐藏底部进度条与页码
@@ -38,12 +38,15 @@ md2cards — 将 Markdown 渲染并智能分页切分为固定长宽比的阅读
       --debug-html          在输出目录保留渲染后的 HTML 便于调试
   -h, --help                显示此帮助信息
 
-手动强制分页:
-  在 Markdown 任意位置单独一行写入 <!-- pagebreak --> 即可强制换页。
+语法扩展支持:
+  - 数学公式: $...$, $$...$$, \\(...\\), \\[...\\], 裸 \\begin{align}...\\end{align} 及表格内直接写 | 与 \\|
+  - 流程图等: \`\`\`mermaid 代码块自动渲染为对应主题矢量图
+  - 提示卡片: > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION] 渲染为 HeroUI Alert 组件
+  - 手动分页: 在 Markdown 任意位置单独一行写入 <!-- pagebreak --> 即可强制换页
 
 示例:
-  node md2cards.mjs ../Reparam/Reparam.md
-  node md2cards.mjs ../Reparam/Reparam.md -r 9:16 -t dark
+  node md2cards.mjs ../lstm/lstm.md
+  node md2cards.mjs ../VAE-Loss/loss.md -r 9:16
   node md2cards.mjs ../Reparam/Reparam.md -r 16:9 -w 1920 --split-heading 3
 `;
 
@@ -114,7 +117,6 @@ async function main() {
       width: { type: 'string', short: 'w', default: '1080' },
       scale: { type: 'string', short: 's', default: '2' },
       'font-size': { type: 'string', short: 'f' },
-      theme: { type: 'string', short: 't', default: 'paper' },
       frameless: { type: 'boolean', default: false },
       'no-header': { type: 'boolean', default: false },
       'no-footer': { type: 'boolean', default: false },
@@ -151,11 +153,6 @@ async function main() {
   const actualPixelWidth = Math.round(logicalWidth * scale);
   const actualPixelHeight = Math.round(logicalHeight * scale);
 
-  const themeName = values.theme.toLowerCase();
-  if (!THEMES[themeName]) {
-    throw new Error(`未知主题 "${values.theme}"，可选: ${Object.keys(THEMES).join(', ')}`);
-  }
-
   const format = values.format.toLowerCase();
   if (!['png', 'jpeg', 'webp'].includes(format)) {
     throw new Error(`不支持的图片格式 "${values.format}"，可选: png, jpeg, webp`);
@@ -180,18 +177,40 @@ async function main() {
 
   const browserPath = findSystemBrowser(values.browser);
 
-  // 1. Read and render Markdown -> HTML
-  const markdownText = await fs.readFile(inputPath, 'utf8');
-  const { html: renderedHtml, title: extractedTitle } = renderMarkdown(markdownText, mdDir);
-  const docTitle = values.title !== undefined ? values.title : extractedTitle || mdBase;
+  // 1. Read Markdown & compile/load cached HeroUI v3 stylesheet in parallel
+  const [markdownText, heroUiCssUrl] = await Promise.all([
+    fs.readFile(inputPath, 'utf8'),
+    ensureHeroUiStylesheet(__dirname),
+  ]);
+
+  const {
+    html: renderedHtml,
+    title: extractedTitle,
+    titleHtml: extractedTitleHtml,
+    hasMermaid,
+  } = renderMarkdown(markdownText, mdDir);
+
+  let docTitle;
+  let docTitleHtml;
+  if (values.title !== undefined) {
+    docTitle = values.title;
+    // Allow inline math / code inside custom `--title` as well
+    const parsedCustom = renderMarkdown(`# ${values.title}`, mdDir);
+    docTitleHtml = parsedCustom.titleHtml || escapeHtml(values.title);
+  } else {
+    docTitle = extractedTitle || mdBase;
+    docTitleHtml = extractedTitleHtml || escapeHtml(docTitle);
+  }
 
   const fullHtml = buildHtmlDocument({
     renderedHtml,
     docTitle,
+    docTitleHtml,
+    hasMermaid,
+    heroUiCssUrl,
     logicalWidth,
     logicalHeight,
     fontSize,
-    themeName,
     frameless: values.frameless,
     showHeader: !values['no-header'],
     showFooter: !values['no-footer'],
@@ -202,7 +221,7 @@ async function main() {
 
   await fs.mkdir(outDir, { recursive: true });
 
-  // Write HTML file (needed so file:// CSS, local KaTeX fonts, and local images load reliably)
+  // Write HTML file (needed so file:// CSS, local KaTeX fonts, Mermaid bundle, and local images load reliably)
   const htmlPath = values['debug-html']
     ? path.join(outDir, '_debug.html')
     : path.join(os.tmpdir(), `md2cards_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.html`);
@@ -237,8 +256,8 @@ async function main() {
       timeout: 30000,
     });
 
-    // Execute smart DOM pagination inside the live browser
-    const stats = await page.evaluate(() => window.__paginateCards());
+    // Execute Mermaid rendering + smart DOM pagination inside the live browser
+    await page.evaluate(() => window.__paginateCards());
     const cardHandles = await page.$$('.card-frame');
 
     if (cardHandles.length === 0) {
@@ -280,7 +299,7 @@ async function main() {
     console.log(`  源文件: ${inputPath}`);
     console.log(`  输出目录: ${outDir}`);
     console.log(
-      `  规格: 比例 ${values.ratio} | 分辨率 ${actualPixelWidth}×${actualPixelHeight}px (@${scale}x) | 主题 ${themeName} | 字号 ${fontSize}px`
+      `  规格: 比例 ${values.ratio} | 分辨率 ${actualPixelWidth}×${actualPixelHeight}px (@${scale}x) | 风格 HeroUI v3 | 字号 ${fontSize}px`
     );
     for (const f of savedFiles) {
       console.log(`  - ${path.basename(f)}`);

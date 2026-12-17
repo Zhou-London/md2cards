@@ -10,9 +10,13 @@
     "render": "node md2cards.mjs"
   },
   "dependencies": {
+    "@heroui/styles": "^3.2.9",
+    "@tailwindcss/node": "^4.3.5",
     "highlight.js": "^11.11.1",
     "katex": "^0.16.21",
     "markdown-it": "^14.1.0",
-    "puppeteer-core": "^24.4.0"
+    "mermaid": "^13.0.0",
+    "puppeteer-core": "^24.4.0",
+    "tailwindcss": "^4.3.5"
   }
 }
